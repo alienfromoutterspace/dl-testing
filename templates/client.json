@@ -1,0 +1,10 @@
+{
+  "client": "{{client}}",
+  "domains": ["example.com"],
+  "startUrl": null,
+  "dataLayerNames": ["dataLayer"],
+  "sgtmHosts": [],
+  "redactParams": [],
+  "profile": "chrome-profile",
+  "context": []
+}

@@ -1,0 +1,484 @@
+#!/usr/bin/env node
+// dlt: dataLayer testing kit. `dlt help` for the commands.
+import { execFileSync, spawn } from "node:child_process"
+import crypto from "node:crypto"
+import fs from "node:fs"
+import path from "node:path"
+import {
+  CONFIG,
+  CURRENT,
+  DLT_HOME,
+  KIT,
+  REGISTRY,
+  RUNTIME,
+  STATE_DIR,
+  effectiveConfig,
+  expandHome,
+  normalize,
+  readJson,
+  readRecords,
+  slugify,
+  today,
+  writeJson,
+} from "./lib/common.mjs"
+import { c, details, headline, withStatus } from "./lib/format.mjs"
+
+const HELP = `dlt — dataLayer testing kit
+  code ${KIT}
+  data ${DLT_HOME} (config.json, clients.json, state/)
+
+  dlt new <client> "<title>" [--folder <dir>] [--domain a.com,b.com] [--url <start url>]
+                              new test folder in the client's testing/ folder, becomes current
+  dlt use <test folder | client>   make a test current (a client = its latest test)
+  dlt clients                 known clients and their testing folders
+  dlt status                  current test, Chrome, recorder
+
+  dlt start [url]             open the test Chrome (right half of the screen) and start recording
+  dlt mark "<T1 … (Claude|you)>"   start a step: label + consent/cookie/GTM snapshot
+  dlt run '<js>'              act in the page (or pipe the code on stdin). Helpers:
+                              click(t) fill(t,v) press(t,key) select(t,v) check(t) hover(t)
+                              highlight(t,label) go(url) look() shot(name) state() wait(ms)
+                              mark(label) page context — t = Playwright selector or locator
+  dlt look                    the page's accessibility tree (to find elements)
+  dlt shot [name]             screenshot into recordings/shots/
+  dlt show [--step T3] [--from N] [--to N] [--all] [--json]
+                              records of the current step (default) with full detail
+  dlt feed [--all] [--wide]   live feed for a VS Code terminal; follows the current test
+  dlt render                  recordings/recording.md: timeline, consent, CSP, hits, every push
+  dlt stop [--close]          stop recording (--close also closes the test Chrome)
+`
+
+// ---------- small utilities ----------
+
+function die(message, code = 1) {
+  console.error(message)
+  process.exit(code)
+}
+function parseArgs(argv) {
+  const positional = []
+  const flags = {}
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a.startsWith("--")) {
+      const key = a.slice(2)
+      const next = argv[i + 1]
+      if (next !== undefined && !next.startsWith("--")) {
+        flags[key] = next
+        i++
+      } else flags[key] = true
+    } else positional.push(a)
+  }
+  return { positional, flags }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+function needCurrent() {
+  const cur = readJson(CURRENT)
+  if (!cur?.testDir || !fs.existsSync(cur.testDir)) die("no current test: dlt new <client> \"<title>\" or dlt use <folder>")
+  return effectiveConfig(cur.testDir)
+}
+function setCurrent(testDir) {
+  writeJson(CURRENT, { testDir, since: new Date().toISOString() })
+}
+async function cdpAlive(port) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+async function recorderHealth(rt) {
+  if (!rt?.token || !rt?.controlPort) return null
+  try {
+    const res = await fetch(`http://127.0.0.1:${rt.controlPort}/health`, { headers: { "x-token": rt.token }, signal: AbortSignal.timeout(1500) })
+    return res.ok ? await res.json() : null
+  } catch {
+    return null
+  }
+}
+async function control(route, body = "") {
+  const rt = readJson(RUNTIME)
+  if (!(await recorderHealth(rt))) die("the recorder is not running: dlt start")
+  const res = await fetch(`http://127.0.0.1:${rt.controlPort}${route}`, { method: "POST", headers: { "x-token": rt.token }, body })
+  const out = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))
+  if (!out.ok) die(`error: ${out.error}`)
+  return out.result
+}
+function printResult(result) {
+  if (result === undefined || result === null) return
+  if (typeof result === "string") console.log(result)
+  else console.log(JSON.stringify(result, null, 2))
+}
+
+// ---------- clients and folders ----------
+
+const searchRoots = () => (process.env.DLT_SEARCH_ROOTS ? process.env.DLT_SEARCH_ROOTS.split(":") : (CONFIG.searchRoots ?? []))
+
+function findClientFolders(name) {
+  const wanted = normalize(name)
+  const exact = []
+  const partial = []
+  for (const root of searchRoots()) {
+    const dir = expandHome(root)
+    if (!fs.existsSync(dir)) continue
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue
+      const n = normalize(entry.name)
+      if (!n) continue
+      const full = path.join(dir, entry.name)
+      if (n === wanted) exact.push(full)
+      else if (n.includes(wanted) || (n.length >= 4 && wanted.includes(n))) partial.push(full)
+    }
+  }
+  return { exact, partial }
+}
+
+function fillTemplate(file, values) {
+  let text = fs.readFileSync(path.join(KIT, "templates", file), "utf8")
+  for (const [key, value] of Object.entries(values)) text = text.replaceAll(`{{${key}}}`, value)
+  return text
+}
+
+function addHistoryRow(indexFile, row) {
+  const text = fs.readFileSync(indexFile, "utf8")
+  const marker = "<!-- dlt:history-end -->"
+  fs.writeFileSync(indexFile, text.includes(marker) ? text.replace(marker, `${row}\n${marker}`) : `${text.trimEnd()}\n${row}\n`)
+}
+
+async function cmdNew(argv) {
+  const { positional, flags } = parseArgs(argv)
+  const [clientName, title] = positional
+  if (!clientName || !title) die('usage: dlt new <client> "<title>" [--folder <dir>] [--domain a.com] [--url <start url>]')
+  const registry = readJson(REGISTRY, {})
+  const key = normalize(clientName)
+  let entry = registry[key]
+  let resolvedBy = "registry"
+
+  if (!entry || flags.folder) {
+    let folder = flags.folder ? path.resolve(expandHome(flags.folder)) : null
+    resolvedBy = "--folder"
+    if (!folder) {
+      const found = findClientFolders(clientName)
+      if (found.exact.length === 1) {
+        folder = found.exact[0]
+        resolvedBy = "existing client folder"
+      } else if (found.exact.length > 1) die(`several folders are named "${clientName}":\n  ${found.exact.join("\n  ")}\nrerun with --folder <one of them>`, 2)
+      else if (found.partial.length)
+        die(`no folder named exactly "${clientName}", but these look related:\n  ${found.partial.join("\n  ")}\nask which one is the client's (or where a new one goes), then rerun with --folder <dir>`, 2)
+      else die(`no folder for "${clientName}" in ${searchRoots().join(", ")} (searchRoots in ${path.join(DLT_HOME, "config.json")}).\nask where the client's folder is (or should be), then rerun with --folder <dir>`, 3)
+    }
+    const testing = path.basename(folder).toLowerCase() === "testing" ? folder : path.join(folder, "testing")
+    // Name the client as its folder does (FakeShop, not fakeshop).
+    const name = entry?.name ?? (resolvedBy === "existing client folder" ? path.basename(folder) : clientName)
+    entry = { name, testing }
+    registry[key] = entry
+    writeJson(REGISTRY, registry)
+  }
+
+  const testing = entry.testing
+  const firstTime = !fs.existsSync(path.join(testing, "client.json"))
+  fs.mkdirSync(testing, { recursive: true })
+
+  // Client settings, created once and kept.
+  const clientFile = path.join(testing, "client.json")
+  const client = readJson(clientFile) ?? JSON.parse(fillTemplate("client.json", { client: entry.name }))
+  if (flags.domain) client.domains = String(flags.domain).split(",").map((s) => s.trim()).filter(Boolean)
+  if (flags.url && !client.startUrl) client.startUrl = flags.url
+  writeJson(clientFile, client)
+
+  const indexFile = path.join(testing, "TESTING-INDEX.md")
+  if (!fs.existsSync(indexFile)) fs.writeFileSync(indexFile, fillTemplate("TESTING-INDEX.md", { client: entry.name, testing, kit: KIT }))
+
+  // The test folder: one per test, never reused.
+  const base = `${today()}-${slugify(title)}`
+  let name = base
+  for (let n = 2; fs.existsSync(path.join(testing, name)); n++) name = `${base}-${n}`
+  const testDir = path.join(testing, name)
+  fs.mkdirSync(path.join(testDir, "recordings"), { recursive: true })
+  writeJson(path.join(testDir, "test.json"), { client: entry.name, title, created: new Date().toISOString(), ...(flags.url ? { startUrl: flags.url } : {}) })
+
+  const cfg = effectiveConfig(testDir)
+  fs.writeFileSync(
+    path.join(testDir, "TEST-LOG.md"),
+    fillTemplate("TEST-LOG.md", {
+      client: entry.name,
+      title,
+      date: today(),
+      testDir,
+      testing,
+      profile: cfg.profile,
+      domains: cfg.domains.join(", ") || "(set in client.json)",
+      startUrl: cfg.startUrl ?? "(set in client.json)",
+    }),
+  )
+  addHistoryRow(indexFile, `| ${today()} | [${name}](${path.join(testDir, "TEST-LOG.md")}) | ${title} | ⏳ planned | |`)
+  setCurrent(testDir)
+
+  console.log(`client      ${entry.name} (${resolvedBy}${firstTime ? ", first test" : ""})`)
+  console.log(`testing     ${testing}`)
+  console.log(`test        ${testDir}`)
+  console.log(`log         ${path.join(testDir, "TEST-LOG.md")}`)
+  console.log(`index       ${indexFile}`)
+  console.log(`settings    ${clientFile}`)
+  if (!cfg.domains.length || cfg.domains.includes("example.com")) console.log(c.yellow(`\nset "domains" (and "startUrl") in ${clientFile} before dlt start`))
+}
+
+function cmdUse(argv) {
+  const target = argv[0]
+  if (!target) die("usage: dlt use <test folder | client>")
+  const asPath = path.resolve(expandHome(target))
+  if (fs.existsSync(path.join(asPath, "test.json"))) {
+    setCurrent(asPath)
+    return console.log(`current test: ${asPath}`)
+  }
+  const entry = readJson(REGISTRY, {})[normalize(target)]
+  if (!entry) die(`not a test folder and not a known client: ${target}`)
+  const tests = fs
+    .readdirSync(entry.testing, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && fs.existsSync(path.join(entry.testing, e.name, "test.json")))
+    .map((e) => e.name)
+    .sort()
+  if (!tests.length) die(`${entry.name} has no dlt test yet: dlt new ${target} "<title>"`)
+  const testDir = path.join(entry.testing, tests.at(-1))
+  setCurrent(testDir)
+  console.log(`current test: ${testDir}`)
+}
+
+function cmdClients() {
+  const registry = readJson(REGISTRY, {})
+  for (const entry of Object.values(registry)) {
+    const tests = fs.existsSync(entry.testing) ? fs.readdirSync(entry.testing).filter((n) => fs.existsSync(path.join(entry.testing, n, "TEST-LOG.md"))).sort() : []
+    console.log(`${c.bold(entry.name.padEnd(16))} ${entry.testing}  ${c.dim(`${tests.length} test folders${tests.length ? `, latest ${tests.at(-1)}` : ""}`)}`)
+  }
+  if (!Object.keys(registry).length) console.log("no clients yet")
+}
+
+// ---------- Chrome and recorder ----------
+
+// The test Chrome: a normal Chrome with the client's own profile and a
+// debugging port. CHROME_PATH overrides the browser (e.g. Chrome Beta).
+function launchChrome(args) {
+  if (process.platform === "darwin" && !process.env.CHROME_PATH) {
+    execFileSync("open", ["-na", "Google Chrome", "--args", ...args])
+    return
+  }
+  const candidates = process.env.CHROME_PATH
+    ? [process.env.CHROME_PATH]
+    : process.platform === "win32"
+      ? [
+          path.join(process.env.PROGRAMFILES ?? "C:\\Program Files", "Google/Chrome/Application/chrome.exe"),
+          path.join(process.env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "Google/Chrome/Application/chrome.exe"),
+          path.join(process.env.LOCALAPPDATA ?? "", "Google/Chrome/Application/chrome.exe"),
+        ]
+      : ["/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium"]
+  const binary = candidates.find((file) => fs.existsSync(file))
+  if (!binary) die(`Google Chrome not found. Set CHROME_PATH to the browser's executable.`)
+  spawn(binary, args, { detached: true, stdio: "ignore" }).unref()
+}
+
+// One-time install of the only dependency, playwright-core (no browser download).
+function ensureDependencies() {
+  if (fs.existsSync(path.join(KIT, "node_modules", "playwright-core"))) return
+  console.log("installing playwright-core (one time) …")
+  execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], { cwd: KIT, stdio: "inherit" })
+}
+
+function windowArgs(where) {
+  if (where === "none") return []
+  if (process.platform !== "darwin") return ["--window-size=1100,1000"]
+  try {
+    const js =
+      'ObjC.import("AppKit");const f=$.NSScreen.mainScreen.visibleFrame;const full=$.NSScreen.screens.objectAtIndex(0).frame;' +
+      "JSON.stringify({x:f.origin.x,y:full.size.height-(f.origin.y+f.size.height),w:f.size.width,h:f.size.height})"
+    const s = JSON.parse(execFileSync("osascript", ["-l", "JavaScript", "-e", js], { encoding: "utf8" }))
+    const half = Math.round(s.w / 2)
+    const x = where === "left" ? s.x : where === "full" ? s.x : s.x + half
+    const w = where === "full" ? s.w : half
+    return [`--window-position=${Math.round(x)},${Math.round(s.y)}`, `--window-size=${w},${Math.round(s.h)}`]
+  } catch {
+    return ["--window-size=1100,1000"]
+  }
+}
+
+async function cmdStart(argv) {
+  const cfg = needCurrent()
+  if (!cfg.domains.length || cfg.domains.includes("example.com")) die(`set "domains" in ${path.join(cfg.testingDir, "client.json")} first`)
+  if (argv[0]) cfg.startUrl = argv[0]
+  let rt = readJson(RUNTIME, {})
+
+  // A recorder already running: same test = keep it, another test = replace it.
+  const health = await recorderHealth(rt)
+  if (health && health.recording === cfg.recording) {
+    console.log(`already recording ${cfg.recording}`)
+    if (argv[0]) printResult(await control("/run", `return await go(${JSON.stringify(argv[0])})`))
+    return
+  }
+  if (health) {
+    await fetch(`http://127.0.0.1:${rt.controlPort}/stop`, { method: "POST", headers: { "x-token": rt.token } }).catch(() => {})
+    await sleep(400)
+  }
+
+  // A normal Chrome (not one launched by automation) shows basic-auth
+  // dialogs and allows Google sign-in.
+  ensureDependencies()
+  if (await cdpAlive(cfg.cdpPort)) {
+    if (rt.profile && rt.profile !== cfg.profile)
+      die(`the test Chrome for another profile is open (${rt.profile}).\nrun: dlt stop --close   (closes that window), then dlt start again`)
+  } else {
+    fs.mkdirSync(cfg.profile, { recursive: true })
+    launchChrome([
+      `--user-data-dir=${cfg.profile}`,
+      `--remote-debugging-port=${cfg.cdpPort}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      ...windowArgs(cfg.window),
+    ])
+    let up = false
+    for (let i = 0; i < 40 && !up; i++) {
+      await sleep(500)
+      up = await cdpAlive(cfg.cdpPort)
+    }
+    if (!up) die(`Chrome did not open its debugging port ${cfg.cdpPort}. Is a Chrome with this profile already open without it? Close it and retry.`)
+  }
+
+  const token = crypto.randomBytes(16).toString("hex")
+  const runFile = path.join(STATE_DIR, "recorder.json")
+  writeJson(runFile, { ...cfg, token }, 0o600)
+  const logFile = path.join(cfg.testDir, "recordings", "recorder.log")
+  const log = fs.openSync(logFile, "a")
+  const child = spawn(process.execPath, [path.join(KIT, "lib", "recorder.mjs"), runFile], { detached: true, stdio: ["ignore", log, log], cwd: KIT })
+  child.unref()
+  rt = { pid: child.pid, token, controlPort: cfg.controlPort, cdpPort: cfg.cdpPort, profile: cfg.profile, recording: cfg.recording, testDir: cfg.testDir }
+  writeJson(RUNTIME, rt, 0o600)
+
+  for (let i = 0; i < 30; i++) {
+    await sleep(500)
+    if (await recorderHealth(rt)) {
+      console.log(`recording   ${cfg.recording}`)
+      console.log(`client      ${cfg.client}: ${cfg.domains.join(", ")}`)
+      console.log(`profile     ${cfg.profile}`)
+      if (cfg.startUrl) console.log(`opening     ${cfg.startUrl}`)
+      return
+    }
+  }
+  die(`the recorder did not start, see ${logFile}:\n${fs.readFileSync(logFile, "utf8").split("\n").slice(-15).join("\n")}`)
+}
+
+async function cmdStop(argv) {
+  const { flags } = parseArgs(argv)
+  const rt = readJson(RUNTIME, {})
+  const health = await recorderHealth(rt)
+  if (health) {
+    await fetch(`http://127.0.0.1:${rt.controlPort}${flags.close ? "/close" : "/stop"}`, { method: "POST", headers: { "x-token": rt.token } }).catch(() => {})
+    console.log(flags.close ? "recorder stopped, test Chrome closed" : "recorder stopped (the test Chrome stays open)")
+  } else console.log("the recorder was not running")
+  writeJson(RUNTIME, flags.close ? {} : { cdpPort: rt.cdpPort, profile: rt.profile }, 0o600)
+}
+
+async function cmdStatus() {
+  const cur = readJson(CURRENT)
+  const rt = readJson(RUNTIME, {})
+  if (!cur?.testDir) return console.log("no current test")
+  const cfg = effectiveConfig(cur.testDir)
+  const health = await recorderHealth(rt)
+  const records = readRecords(cfg.recording).filter((r) => r.kind !== "status")
+  console.log(`test        ${cfg.testDir}`)
+  console.log(`client      ${cfg.client}: ${cfg.domains.join(", ")}`)
+  console.log(`chrome      ${(await cdpAlive(cfg.cdpPort)) ? `open (port ${cfg.cdpPort}, profile ${rt.profile ?? "?"})` : "closed"}`)
+  console.log(`recorder    ${health ? (health.recording === cfg.recording ? "recording this test" : `recording ANOTHER test: ${health.recording}`) : "stopped"}`)
+  console.log(`records     ${records.length}${health?.step ? `, step: ${health.step}` : ""}`)
+  for (const r of withStatus(readRecords(cfg.recording)).slice(-6)) console.log("  " + headline(r, process.stdout.columns ?? 160))
+}
+
+// ---------- reading the recording ----------
+
+function cmdShow(argv) {
+  const { flags } = parseArgs(argv)
+  const cfg = needCurrent()
+  let records = withStatus(readRecords(cfg.recording))
+  if (flags.from || flags.to) records = records.filter((r) => r.seq >= Number(flags.from ?? 0) && r.seq <= Number(flags.to ?? Infinity))
+  else if (flags.step) records = records.filter((r) => (r.step ?? "").startsWith(String(flags.step)))
+  else if (!flags.all) {
+    const lastMark = records.findLastIndex((r) => r.kind === "mark")
+    records = records.slice(Math.max(0, lastMark))
+  }
+  if (flags.json) return records.forEach((r) => console.log(JSON.stringify(r)))
+  const quiet = (r) => r.kind === "push" && /^gtm\.(dom|load|js|scrollDepth|timer|elementVisibility)$/.test(r.data?.event ?? "")
+  for (const r of records) {
+    console.log(headline(r, Infinity))
+    const more = quiet(r) ? null : details(r)
+    if (more) console.log(c.dim(more))
+  }
+  if (!records.length) console.log("nothing recorded for that selection")
+}
+
+async function cmdFeed(argv) {
+  const { flags } = parseArgs(argv)
+  const { runFeed } = await import("./lib/feed.mjs")
+  await runFeed({ all: !!flags.all, wide: !!flags.wide })
+}
+
+async function cmdRender() {
+  const cfg = needCurrent()
+  const { render } = await import("./lib/render.mjs")
+  const out = await render(cfg)
+  console.log(out)
+}
+
+// ---------- main ----------
+
+const [command, ...rest] = process.argv.slice(2)
+const readStdin = async () => {
+  let s = ""
+  for await (const chunk of process.stdin) s += chunk
+  return s
+}
+switch (command) {
+  case "new":
+    await cmdNew(rest)
+    break
+  case "use":
+    cmdUse(rest)
+    break
+  case "clients":
+    cmdClients()
+    break
+  case "status":
+    await cmdStatus()
+    break
+  case "start":
+    await cmdStart(rest)
+    break
+  case "stop":
+    await cmdStop(rest)
+    break
+  case "run":
+    printResult(await control("/run", rest.length ? rest.join(" ") : await readStdin()))
+    break
+  case "mark":
+    if (!rest.length) die('usage: dlt mark "T1 … (Claude|you)"')
+    printResult(await control("/run", `return await mark(${JSON.stringify(rest.join(" "))})`))
+    break
+  case "look": {
+    const r = await control("/run", "return await look()")
+    console.log(`${r.url}\n${r.title}\n\n${r.aria}`)
+    break
+  }
+  case "shot":
+    printResult(await control("/run", `return await shot(${JSON.stringify(rest[0] ?? "shot")})`))
+    break
+  case "state":
+    printResult(await control("/run", "return await state()"))
+    break
+  case "show":
+    cmdShow(rest)
+    break
+  case "feed":
+    await cmdFeed(rest)
+    break
+  case "render":
+    await cmdRender()
+    break
+  default:
+    console.log(HELP)
+}

@@ -1,0 +1,8 @@
+node_modules/
+.DS_Store
+*.log
+# user data never lives here, but just in case
+.state/
+clients.json
+recordings/
+chrome-profile*/

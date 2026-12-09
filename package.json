@@ -1,0 +1,17 @@
+{
+  "name": "dl-testing",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Claude Code skill: dataLayer testing in tandem with Claude, in a visible recorded Chrome",
+  "license": "MIT",
+  "bin": {
+    "dlt": "./dlt"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.2"
+  }
+}
