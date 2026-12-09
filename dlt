@@ -21,7 +21,7 @@ import {
   today,
   writeJson,
 } from "./lib/common.mjs"
-import { c, details, headline, withStatus } from "./lib/format.mjs"
+import { c, details, eventName, headline, toMarkdown, withStatus } from "./lib/format.mjs"
 
 const HELP = `dlt — dataLayer testing kit
   code ${KIT}
@@ -43,6 +43,9 @@ const HELP = `dlt — dataLayer testing kit
   dlt shot [name]             screenshot into recordings/shots/
   dlt show [--step T3] [--from N] [--to N] [--all] [--json]
                               records of the current step (default) with full detail
+  dlt md <seq|from-to …> | --event <name>
+                              records as markdown blocks to paste into TEST-LOG.md: pushes as
+                              full JSON, GA4 hits decoded (--event: every push and hit of it)
   dlt feed [--all] [--wide]   live feed for a VS Code terminal; follows the current test
   dlt render                  recordings/recording.md: timeline, consent, CSP, hits, every push
   dlt stop [--close]          stop recording (--close also closes the test Chrome)
@@ -412,6 +415,26 @@ function cmdShow(argv) {
   if (!records.length) console.log("nothing recorded for that selection")
 }
 
+function cmdMd(argv) {
+  const { positional, flags } = parseArgs(argv)
+  const cfg = needCurrent()
+  const records = withStatus(readRecords(cfg.recording))
+  let chosen
+  if (flags.event) {
+    const name = String(flags.event)
+    chosen = records.filter((r) => (r.kind === "push" && eventName(r.data) === name) || (r.kind === "hit" && r.event === name))
+  } else {
+    const wanted = new Set()
+    for (const arg of positional) {
+      const [from, to] = arg.replace(/^#/, "").split("-").map(Number)
+      for (let n = from; n <= (to || from); n++) wanted.add(n)
+    }
+    chosen = records.filter((r) => wanted.has(r.seq))
+  }
+  if (!chosen.length) die('nothing matched: dlt md 151 | dlt md 126-133 | dlt md --event add_to_cart')
+  console.log(chosen.map(toMarkdown).join("\n\n"))
+}
+
 async function cmdFeed(argv) {
   const { flags } = parseArgs(argv)
   const { runFeed } = await import("./lib/feed.mjs")
@@ -472,6 +495,9 @@ switch (command) {
     break
   case "show":
     cmdShow(rest)
+    break
+  case "md":
+    cmdMd(rest)
     break
   case "feed":
     await cmdFeed(rest)

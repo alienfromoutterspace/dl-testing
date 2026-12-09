@@ -67,6 +67,8 @@ _Written at the end._
 **Recorded:** _#seq refs: pushes, hits, consent state_
 **Verdict:**
 
+**Pushes** _(the tested pushes in full: `dlt md <seq>`; plus the hit when the verdict depends on it)_:
+
 ## 5. Consent and CSP
 
 _Consent mode commands and states per step, cookies before/after consent, gcs/gcd on hits; CSP policy and any violations. From `recording.md` → Consent / Content Security Policy._

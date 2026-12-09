@@ -55,7 +55,7 @@ Optional settings go in `~/.dl-testing/config.json`:
 2. **Claude** runs `dlt new acme "checkout events"`. If you have a folder named after the client in a search root, the test goes into `<that folder>/testing/`. If not, Claude asks you where.
 3. **Claude** writes the plan into `TEST-LOG.md`: scope, pre-checks, and scenarios marked *Claude* or *you*, each with the expected result from the spec.
 4. **Claude** runs `dlt start`, and Chrome opens on the right half of the screen. Run `dlt feed` in a terminal to watch pushes and hits live.
-5. **Step by step:** Claude marks the step, acts or asks you to act, reads what was recorded and writes the verdict.
+5. **Step by step:** Claude marks the step, acts or asks you to act, reads what was recorded and writes the verdict, with the tested pushes in full under it (`dlt md`).
 6. **Claude** runs `dlt render` and writes the summary, then updates the client's `TESTING-INDEX.md` history.
 
 ```
@@ -82,6 +82,7 @@ Optional settings go in `~/.dl-testing/config.json`:
 | `dlt run '<js>'` | act in the page: `click(t)`, `fill(t, v)`, `press`, `select`, `check`, `hover`, `go(url)`, `look()`, `shot()`, `state()` |
 | `dlt look` / `dlt shot` | the page's accessibility tree / a screenshot |
 | `dlt show [--step T3] [--from N]` | the current step's records in full |
+| `dlt md <seq …> \| --event add_to_cart` | records as markdown blocks for the test log: pushes as full JSON, GA4 hits decoded |
 | `dlt feed` | live feed in a terminal |
 | `dlt render` | the report |
 | `dlt status` / `dlt clients` | what's running / known clients |

@@ -31,6 +31,7 @@ Fill `TEST-LOG.md` **before any testing**: the header table, section 1 (scope fr
    - **Claude's step:** `dlt look` to find elements, then act, e.g. `dlt run 'await click(page.getByRole("button", {name: "Add to cart"}))'` (also `fill`, `press`, `select`, `check`, `go`). Every click and input is highlighted in the page first.
    - **The user's step:** say exactly what to do in the window and to tell you when it's done. Wait. Never ask for, type or store passwords, payment details or basic-auth credentials: the user types them.
    - `dlt show` → compare pushes, hits, consent and CSP with the expected result → write the case in `TEST-LOG.md` (steps, expected, recorded with `#seq` references, verdict ✅ ❌ ⚠️) and update the plan's Result column.
+   - **Show the pushes in the case itself:** paste every push the case tests, in full, with `dlt md <seq …>` (or `dlt md --event <name>`). Add the matching hit (e.g. what GA4 received) when the verdict depends on it. The reader must see the push next to the verdict, not only a `#seq` reference.
    - The user may click on their own too: read the timeline before assuming a step was yours.
 4. `mailto:`/`tel:` links are safe with `click()`: the default is cancelled after the site's own listeners ran.
 
